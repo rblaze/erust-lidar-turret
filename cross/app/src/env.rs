@@ -1,6 +1,7 @@
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use async_scheduler::executor::Environment;
 use cortex_m::peripheral::{SCB, scb::VectActive};
-use portable_atomic::{AtomicBool, Ordering};
 
 use crate::system_time::Ticker;
 

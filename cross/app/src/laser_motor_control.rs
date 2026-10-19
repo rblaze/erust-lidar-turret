@@ -24,7 +24,7 @@ impl LaserMotorControl {
         phase4: PA11<Output<PushPull>>,
         mut sensor: PA0<Input<Floating>>,
         timer: Timer<TIM6>,
-        rcc: &Rcc,
+        rcc: &mut Rcc,
     ) -> Self {
         let mut motor = StepperMotor::new(phase1, phase2, phase3, phase4);
 

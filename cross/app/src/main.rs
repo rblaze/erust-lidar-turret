@@ -15,7 +15,6 @@ use core::pin::pin;
 use async_scheduler::executor::LocalExecutor;
 use cortex_m_rt::entry;
 use fugit::HertzU32;
-use futures::task::LocalFutureObj;
 use rtt_target::debug_rprintln;
 #[cfg(debug_assertions)]
 use rtt_target::rtt_init_print;
@@ -61,39 +60,39 @@ fn main() -> ! {
         #[cfg(debug_assertions)]
         {
             dp.DBG.cr().modify(|_, w| w.dbg_stop().set_bit());
-            dp.RCC.ahbenr().modify(|_, w| w.dmaen().set_bit());
+            dp.RCC.ahbenr().modify(|_, w| w.dma1en().set_bit());
         }
 
         let clocks = Config::sysclk_hsi(Prescaler::Div1);
-        let rcc = dp.RCC.constrain(clocks);
+        let mut rcc = dp.RCC.constrain(clocks);
         let mut exti = dp.EXTI;
 
         let ticker = Ticker::new(cp.SYST, &rcc);
 
-        let gpioa = dp.GPIOA.split(&rcc);
-        let gpiob = dp.GPIOB.split(&rcc);
+        let gpioa = dp.GPIOA.split(&mut rcc);
+        let gpiob = dp.GPIOB.split(&mut rcc);
 
         // Set PWM cycle to 10000 Hz to reduce power noise
         let max_duty = (rcc.sysclk().to_Hz() / 10000).clamp(0, u16::MAX as u32);
-        let motor_pwm = dp.TIM3.constrain().pwm(0, max_duty as u16, &rcc);
+        let motor_pwm = dp.TIM3.constrain().pwm(0, max_duty as u16, &mut rcc);
         let motor_control = LidarMotorControl::new(
             motor_pwm,
-            gpioa.pa6.into_alternate_function(),
+            gpioa.pa6.into_alternate(),
             gpioa.pa1.into_floating_input(),
             &mut exti,
             HertzU32::Hz(1),
         );
 
-        DMA1::enable(&rcc);
-        DMA1::reset(&rcc);
+        DMA1::enable(&mut rcc);
+        DMA1::reset(&mut rcc);
 
         let host_usart = host_usart::HostUsart::new(
-            gpiob.pb10.into_alternate_function(),
-            gpiob.pb11.into_alternate_function(),
+            gpiob.pb10.into_alternate(),
+            gpiob.pb11.into_alternate(),
             dp.USART3,
             &dp.DMA1,
             &dp.DMAMUX,
-            &rcc,
+            &mut rcc,
         );
 
         let laser_motor_control = laser_motor_control::LaserMotorControl::new(
@@ -103,26 +102,24 @@ fn main() -> ! {
             gpioa.pa11.into_push_pull_output(),
             gpioa.pa0.into_floating_input(),
             dp.TIM6.constrain(),
-            &rcc,
+            &mut rcc,
         );
 
         let mut lidar_reader = lidar_reader::LidarReader::new(
-            gpioa.pa2.into_alternate_function(),
-            gpioa.pa3.into_alternate_function(),
+            gpioa.pa2.into_alternate(),
+            gpioa.pa3.into_alternate(),
             dp.USART2,
-            &rcc,
+            &mut rcc,
         );
 
         debug_rprintln!("entering control loop");
 
         let env = Env::new(ticker);
         LocalExecutor::new(&env).run([
-            LocalFutureObj::new(pin!(panic_if_exited(host_usart.task()))),
-            LocalFutureObj::new(pin!(panic_if_exited(lidar_reader.task()))),
-            LocalFutureObj::new(pin!(panic_if_exited(laser_motor_control.task(ticker)))),
-            LocalFutureObj::new(pin!(panic_if_exited(
-                motor_control.task(Duration::from_secs(1))
-            ))),
+            pin!(panic_if_exited(host_usart.task())),
+            pin!(panic_if_exited(lidar_reader.task())),
+            pin!(panic_if_exited(laser_motor_control.task(ticker))),
+            pin!(panic_if_exited(motor_control.task(Duration::from_secs(1)))),
         ]);
 
         unreachable!()

@@ -79,7 +79,7 @@ static WHEEL_MARK: Mailbox<()> = Mailbox::new();
 #[interrupt]
 fn EXTI0_1() {
     #[allow(unsafe_code)]
-    let exti = unsafe { EXTI::steal() };
+    let mut exti = unsafe { EXTI::steal() };
 
     let falling = exti.is_pending(Event::Gpio1, SignalEdge::Falling);
     exti.unpend(Event::Gpio1);

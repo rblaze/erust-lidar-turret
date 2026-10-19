@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-async-scheduler = { git = "https://github.com/rblaze/rust-async-scheduler.git" }
+async-scheduler = "0.9"
 embedded-hal = "1"
 fugit = "0.6"
 rtt-target = "0.6"

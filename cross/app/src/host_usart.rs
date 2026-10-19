@@ -24,7 +24,7 @@ impl<'a> HostUsart<'a> {
         usart: USART3,
         dma: &'a DMA1,
         dmamux: &DMAMUX,
-        rcc: &Rcc,
+        rcc: &mut Rcc,
     ) -> Self {
         let tx_dma = dma.ch2();
         Self::init_usart(&usart, tx_dma, dmamux, rcc);
@@ -32,7 +32,7 @@ impl<'a> HostUsart<'a> {
         Self { tx_dma }
     }
 
-    fn init_usart(usart: &USART3, tx_dma: &CH, dmamux: &DMAMUX, rcc: &Rcc) {
+    fn init_usart(usart: &USART3, tx_dma: &CH, dmamux: &DMAMUX, rcc: &mut Rcc) {
         #[allow(unsafe_code)]
         unsafe {
             tx_dma

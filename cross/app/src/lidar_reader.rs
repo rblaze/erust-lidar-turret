@@ -20,7 +20,7 @@ impl LidarReader {
         _usart_tx: PA2<Alternate<1>>,
         _usart_rx: PA3<Alternate<1>>,
         usart: USART2,
-        rcc: &Rcc,
+        rcc: &mut Rcc,
     ) -> Self {
         Self::init_usart(&usart, rcc);
         Self::init_lidar(&usart);
@@ -28,7 +28,7 @@ impl LidarReader {
         Self {}
     }
 
-    fn init_usart(usart: &USART2, rcc: &Rcc) {
+    fn init_usart(usart: &USART2, rcc: &mut Rcc) {
         // USART for communicating with LIDAR
         USART2::enable(rcc);
         USART2::reset(rcc);
