@@ -4,9 +4,9 @@ use firmware::types::EventWaiter;
 use fugit::HertzU32;
 use stm32g0_hal::exti::{Event, ExtiExt};
 use stm32g0_hal::gpio::gpioa::{PA1, PA6};
-use stm32g0_hal::gpio::{Alternate, Floating, Input, SignalEdge};
+use stm32g0_hal::gpio::{Analog, Floating, Input, SignalEdge};
 use stm32g0_hal::pac::{EXTI, Interrupt, NVIC, TIM3, interrupt};
-use stm32g0_hal::timer::Pwm;
+use stm32g0_hal::timer::{Channel1, PwmPin};
 
 use firmware::error::Error;
 use firmware::time::{Duration, sleep};
@@ -14,16 +14,16 @@ use firmware::time::{Duration, sleep};
 use crate::host_usart::HOST_USART_EVENT;
 use crate::lidar_reader::DISTANCE_QUEUE;
 
+pub type MotorPwmPin = PwmPin<TIM3, Channel1, PA6<Analog>>;
+
 pub struct LidarMotorControl {
-    motor_pwm: Pwm<TIM3>,
-    motor_pin: PA6<Alternate<1>>,
+    motor_pin: MotorPwmPin,
     target_interval: Duration,
 }
 
 impl LidarMotorControl {
     pub fn new(
-        motor_pwm: Pwm<TIM3>,
-        motor_pin: PA6<Alternate<1>>,
+        motor_pin: MotorPwmPin,
         mark_pin: PA1<Input<Floating>>,
         exti: &mut EXTI,
         target_rpm: HertzU32,
@@ -31,7 +31,6 @@ impl LidarMotorControl {
         Self::init_speed_timer(mark_pin, exti);
 
         Self {
-            motor_pwm,
             motor_pin,
             target_interval: target_rpm.to_duration(),
         }
@@ -48,10 +47,9 @@ impl LidarMotorControl {
         }
     }
 
-    pub async fn task(self, initial_delay: Duration) -> Result<(), Error> {
-        let mut motor_pin = self.motor_pwm.bind_pin(self.motor_pin);
-        let duty = motor_pin.max_duty_cycle() / 2;
-        motor_pin.set_duty_cycle(duty);
+    pub async fn task(mut self, initial_delay: Duration) -> Result<(), Error> {
+        let duty = self.motor_pin.max_duty_cycle() / 2;
+        self.motor_pin.set_duty_cycle(duty);
 
         // Let motor spin up
         sleep(initial_delay).await;
@@ -60,7 +58,7 @@ impl LidarMotorControl {
             self.target_interval,
             duty,
             MarkWaiter {},
-            &mut motor_pin,
+            &mut self.motor_pin,
         )
         .await
     }

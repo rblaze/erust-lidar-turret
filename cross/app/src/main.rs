@@ -19,7 +19,8 @@ use rtt_target::debug_rprintln;
 #[cfg(debug_assertions)]
 use rtt_target::rtt_init_print;
 use stm32g0_hal::gpio::GpioExt;
-use stm32g0_hal::pac::{CorePeripherals, DMA1, Peripherals};
+use stm32g0_hal::pac::{CorePeripherals, DBG, DMA1, Peripherals};
+use stm32g0_hal::pwr::PwrExt;
 use stm32g0_hal::rcc::config::{Config, Prescaler};
 use stm32g0_hal::rcc::{RccExt, ResetEnable};
 use stm32g0_hal::timer::TimerExt;
@@ -52,32 +53,37 @@ fn main() -> ! {
         debug_rprintln!("starting");
 
         let cp = CorePeripherals::take().ok_or(Error::AlreadyTaken)?;
-        let dp = Peripherals::take().ok_or(Error::AlreadyTaken)?;
+        let mut dp = Peripherals::take().ok_or(Error::AlreadyTaken)?;
 
-        // Enable debug while stopped to keep probe-rs happy while WFI
-        // Enabling DMA resolves another instability issue:
-        // https://github.com/probe-rs/probe-rs/issues/350
+        let mut pwr = dp.PWR.constrain(&mut dp.RCC);
+        // Set clock to 16MHz.
+        // Check I2C clock requirements (RM0444 32.4.4) before lowering.
+        let clocks = Config::sysclk_hsi(Prescaler::Div1).enable_lsi();
+        let mut rcc = dp.RCC.constrain(clocks, &mut pwr, &mut dp.FLASH);
+
+        // Keep FCLK/HCLK running in Stop mode so SWD stays attached under `--features debug-stop`,
+        // and enable DMA1 so SRAM stays clocked for RTT in Sleep mode (RM0444 §40.9.1,
+        // https://github.com/probe-rs/probe-rs/issues/350).
         #[cfg(debug_assertions)]
         {
+            DBG::enable(&mut rcc);
             dp.DBG.cr().modify(|_, w| w.dbg_stop().set_bit());
-            dp.RCC.ahbenr().modify(|_, w| w.dma1en().set_bit());
+            let _ = dp.DBG.cr().read();
+            DBG::disable(&mut rcc);
+            DMA1::enable(&mut rcc);
         }
-
-        let clocks = Config::sysclk_hsi(Prescaler::Div1);
-        let mut rcc = dp.RCC.constrain(clocks);
-        let mut exti = dp.EXTI;
 
         let ticker = Ticker::new(cp.SYST, &rcc);
 
         let gpioa = dp.GPIOA.split(&mut rcc);
         let gpiob = dp.GPIOB.split(&mut rcc);
+        let mut exti = dp.EXTI;
 
         // Set PWM cycle to 10000 Hz to reduce power noise
         let max_duty = (rcc.sysclk().to_Hz() / 10000).clamp(0, u16::MAX as u32);
         let motor_pwm = dp.TIM3.constrain().pwm(0, max_duty as u16, &mut rcc);
         let motor_control = LidarMotorControl::new(
-            motor_pwm,
-            gpioa.pa6.into_alternate(),
+            motor_pwm.ch1.bind_pin(gpioa.pa6),
             gpioa.pa1.into_floating_input(),
             &mut exti,
             HertzU32::Hz(1),

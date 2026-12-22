@@ -31,7 +31,7 @@ impl LaserMotorControl {
         // Make timer tick at 1MHz, so we can use precise timing.
         let prescaler = rcc.sysclk().to_Hz() / 1_000_000;
         // Trigger an interrupt every two milliseconds.
-        let counter = timer.upcounter(prescaler as u16 - 1, 2000, rcc);
+        let mut counter = timer.upcounter(prescaler as u16 - 1, 2000, rcc);
 
         counter.listen(BasicTimEvent::Update);
         counter.start();
