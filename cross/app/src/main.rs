@@ -19,7 +19,9 @@ use rtt_target::debug_rprintln;
 #[cfg(debug_assertions)]
 use rtt_target::rtt_init_print;
 use stm32g0_hal::gpio::GpioExt;
-use stm32g0_hal::pac::{CorePeripherals, DBG, DMA1, Peripherals};
+#[cfg(debug_assertions)]
+use stm32g0_hal::pac::DBG;
+use stm32g0_hal::pac::{CorePeripherals, DMA1, Peripherals};
 use stm32g0_hal::pwr::PwrExt;
 use stm32g0_hal::rcc::config::{Config, Prescaler};
 use stm32g0_hal::rcc::{RccExt, ResetEnable};
