@@ -1,12 +1,12 @@
 use core::cell::RefCell;
 
 use critical_section::Mutex;
-use embedded_hal::digital::{InputPin, OutputPin};
+use embedded_hal::digital::InputPin;
 use firmware::error::Error;
 use firmware::time::{Duration, sleep};
 use rtt_target::debug_rprintln;
 use stm32g0_hal::gpio::gpioa::{PA0, PA8, PA9, PA10, PA11};
-use stm32g0_hal::gpio::{Floating, Input, Output, PushPull};
+use stm32g0_hal::gpio::{Floating, Input, Output, OutputGroup, PushPull};
 use stm32g0_hal::pac::{Interrupt, NVIC, TIM6, interrupt};
 use stm32g0_hal::rcc::Rcc;
 use stm32g0_hal::timer::{BasicTimEvent, Counter, Timer};
@@ -26,7 +26,7 @@ impl LaserMotorControl {
         timer: Timer<TIM6>,
         rcc: &mut Rcc,
     ) -> Self {
-        let mut motor = StepperMotor::new(phase1, phase2, phase3, phase4);
+        let mut motor = StepperMotor::new(StepperBus::new((phase1, phase2, phase3, phase4)));
 
         // Make timer tick at 1MHz, so we can use precise timing.
         let prescaler = rcc.sysclk().to_Hz() / 1_000_000;
@@ -68,6 +68,7 @@ impl LaserMotorControl {
             let mut borrow = STATE.borrow_ref_mut(cs);
             let state = borrow.as_mut().expect("StepperData not initialized");
             state.target_position = position;
+            state.timer.start();
         });
     }
 
@@ -114,27 +115,23 @@ impl Phase {
     }
 }
 
+type StepperBus = OutputGroup<(
+    PA8<Output<PushPull>>,
+    PA9<Output<PushPull>>,
+    PA10<Output<PushPull>>,
+    PA11<Output<PushPull>>,
+)>;
+
 #[derive(Debug)]
 struct StepperMotor {
-    phase1: PA8<Output<PushPull>>,
-    phase2: PA9<Output<PushPull>>,
-    phase3: PA10<Output<PushPull>>,
-    phase4: PA11<Output<PushPull>>,
+    bus: StepperBus,
     current_phase: Phase,
 }
 
 impl StepperMotor {
-    fn new(
-        phase1: PA8<Output<PushPull>>,
-        phase2: PA9<Output<PushPull>>,
-        phase3: PA10<Output<PushPull>>,
-        phase4: PA11<Output<PushPull>>,
-    ) -> Self {
+    fn new(bus: StepperBus) -> Self {
         Self {
-            phase1,
-            phase2,
-            phase3,
-            phase4,
+            bus,
             current_phase: Phase::Phase1,
         }
     }
@@ -150,32 +147,17 @@ impl StepperMotor {
     }
 
     fn update_phases(&mut self) {
-        match self.current_phase {
-            Phase::Phase1 => {
-                self.phase1.set_high().ok();
-                self.phase2.set_low().ok();
-                self.phase3.set_low().ok();
-                self.phase4.set_low().ok();
-            }
-            Phase::Phase2 => {
-                self.phase1.set_low().ok();
-                self.phase2.set_high().ok();
-                self.phase3.set_low().ok();
-                self.phase4.set_low().ok();
-            }
-            Phase::Phase3 => {
-                self.phase1.set_low().ok();
-                self.phase2.set_low().ok();
-                self.phase3.set_high().ok();
-                self.phase4.set_low().ok();
-            }
-            Phase::Phase4 => {
-                self.phase1.set_low().ok();
-                self.phase2.set_low().ok();
-                self.phase3.set_low().ok();
-                self.phase4.set_high().ok();
-            }
-        }
+        let bits = match self.current_phase {
+            Phase::Phase1 => 0b0001,
+            Phase::Phase2 => 0b0010,
+            Phase::Phase3 => 0b0100,
+            Phase::Phase4 => 0b1000,
+        };
+        self.bus.set_bits(bits);
+    }
+
+    fn power_off(&mut self) {
+        self.bus.set_all_low();
     }
 }
 
@@ -228,6 +210,9 @@ fn TIM6_DAC_LPTIM1() {
                 state.motor.move_backward();
                 state.current_position = (state.current_position - 1 + TOTAL_STEPS) % TOTAL_STEPS;
             }
+        } else {
+            state.motor.power_off();
+            state.timer.stop();
         }
 
         state.timer.unpend(BasicTimEvent::Update);
