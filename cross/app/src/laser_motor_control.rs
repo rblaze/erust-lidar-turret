@@ -7,7 +7,7 @@ use firmware::time::{Duration, sleep};
 use rtt_target::debug_rprintln;
 use stm32g0_hal::gpio::gpioa::{PA0, PA8, PA9, PA10, PA11};
 use stm32g0_hal::gpio::{Floating, Input, Output, OutputGroup, PushPull};
-use stm32g0_hal::pac::{Interrupt, NVIC, TIM6, interrupt};
+use stm32g0_hal::pac::{GPIOA, Interrupt, NVIC, RCC, TIM6, interrupt};
 use stm32g0_hal::rcc::Rcc;
 use stm32g0_hal::timer::{BasicTimEvent, Counter, Timer};
 
@@ -25,23 +25,34 @@ impl LaserMotorControl {
         mut sensor: PA0<Input<Floating>>,
         timer: Timer<TIM6>,
         rcc: &mut Rcc,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let mut motor = StepperMotor::new(StepperBus::new((phase1, phase2, phase3, phase4)));
 
         // Make timer tick at 1MHz, so we can use precise timing.
-        let prescaler = rcc.sysclk().to_Hz() / 1_000_000;
-        // Trigger an interrupt every two milliseconds.
-        let mut counter = timer.upcounter(prescaler as u16 - 1, 2000, rcc);
-
-        counter.listen(BasicTimEvent::Update);
+        let prescaler = rcc.tim_pclk().to_Hz() / 1_000_000;
+        assert!(prescaler >= 1, "TIMPCLK must be at least 1 MHz");
+        // Trigger an interrupt every two milliseconds (ARR is 0-indexed: 0..=1999).
+        let mut counter = timer.upcounter(prescaler as u16 - 1, 2000 - 1, rcc);
         counter.start();
 
-        // Reset motor to zero position.
+        // Reset motor to zero position with a bounded step limit.
+        let mut steps = 0;
         while sensor.is_low().expect("Laser position read failed") {
+            if steps >= HOMING_MAX_STEPS {
+                motor.power_off();
+                counter.stop();
+                return Err(Error::HomingTimeout);
+            }
             motor.move_backward();
+            steps += 1;
             while !counter.is_pending(BasicTimEvent::Update) {}
             counter.unpend(BasicTimEvent::Update);
         }
+
+        motor.power_off();
+        counter.stop();
+        counter.unpend(BasicTimEvent::Update);
+        counter.listen(BasicTimEvent::Update);
 
         critical_section::with(|cs| {
             let mut borrow = STATE.borrow_ref_mut(cs);
@@ -58,11 +69,12 @@ impl LaserMotorControl {
             NVIC::unmask(Interrupt::TIM6_DAC_LPTIM1);
         }
 
-        Self {}
+        Ok(Self {})
     }
 
     // TODO: this function should get a fractional value
     pub fn set_target_position(&self, position: i32) {
+        let position = position.rem_euclid(TOTAL_STEPS);
         debug_rprintln!("Setting target position to {}", position);
         critical_section::with(|cs| {
             let mut borrow = STATE.borrow_ref_mut(cs);
@@ -76,7 +88,7 @@ impl LaserMotorControl {
     pub async fn task(&self, ticker: Ticker) -> Result<(), Error> {
         loop {
             let ticks = ticker.ticks();
-            let position = ticks as i32 % TOTAL_STEPS;
+            let position = (ticks % TOTAL_STEPS as u64) as i32;
             self.set_target_position(position);
 
             sleep(Duration::from_secs(5)).await;
@@ -86,6 +98,26 @@ impl LaserMotorControl {
 
 /// Number of total steps for a full rotation of the stepper motor.
 const TOTAL_STEPS: i32 = 2048;
+/// Maximum homing steps before assuming the optical sensor failed or is blocked.
+const HOMING_MAX_STEPS: i32 = TOTAL_STEPS + 64;
+
+/// Stops `TIM6` and drives all stepper phase pins (`PA8..PA11`) low without borrowing `STATE`.
+///
+/// Intended for panic shutdown after interrupts are disabled.
+#[allow(dead_code, unsafe_code)]
+pub fn emergency_stop() {
+    let rcc = unsafe { RCC::steal() };
+    if rcc.apbenr1().read().tim6en().bit_is_set() {
+        let tim6 = unsafe { TIM6::steal() };
+        tim6.cr1().modify(|_, w| w.cen().disabled());
+    }
+    if rcc.iopenr().read().gpioaen().bit_is_set() {
+        let gpioa = unsafe { GPIOA::steal() };
+        gpioa
+            .bsrr()
+            .write(|w| w.br8().reset().br9().reset().br10().reset().br11().reset());
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Phase {
@@ -195,9 +227,14 @@ static STATE: Mutex<RefCell<Option<StepperData>>> = Mutex::new(RefCell::new(None
 fn TIM6_DAC_LPTIM1() {
     critical_section::with(|cs| {
         let mut borrow = STATE.borrow_ref_mut(cs);
-        let state = borrow
-            .as_mut()
-            .expect("StepperData must be initialized before TIM6 interrupt");
+        let Some(state) = borrow.as_mut() else {
+            return;
+        };
+
+        if !state.timer.is_pending(BasicTimEvent::Update) {
+            return;
+        }
+        state.timer.unpend(BasicTimEvent::Update);
 
         debug_assert!(state.current_position >= 0 && state.current_position < TOTAL_STEPS);
         debug_assert!(state.target_position >= 0 && state.target_position < TOTAL_STEPS);
@@ -214,7 +251,5 @@ fn TIM6_DAC_LPTIM1() {
             state.motor.power_off();
             state.timer.stop();
         }
-
-        state.timer.unpend(BasicTimEvent::Update);
     });
 }

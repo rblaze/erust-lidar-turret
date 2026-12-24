@@ -108,7 +108,7 @@ fn main() -> ! {
             gpioa.pa0.into_floating_input(),
             dp.TIM6.constrain(),
             &mut rcc,
-        );
+        )?;
 
         let mut lidar_reader = lidar_reader::LidarReader::new(
             gpioa.pa2.into_alternate(),
