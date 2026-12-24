@@ -8,8 +8,8 @@ pub enum Error {
     AlreadyTaken,
     #[error(transparent)]
     Mailbox(#[from] async_scheduler::mailbox::Error),
-    #[error("Device busy")]
-    DeviceBusy,
+    #[error("Stepper homing timed out")]
+    HomingTimeout,
     #[error("Queue overrun")]
     QueueOverrun,
 }

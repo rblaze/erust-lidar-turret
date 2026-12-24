@@ -9,10 +9,11 @@ use stm32g0_hal::pac::{EXTI, Interrupt, NVIC, TIM3, interrupt};
 use stm32g0_hal::timer::{Channel1, PwmPin};
 
 use firmware::error::Error;
-use firmware::time::{Duration, sleep};
+use firmware::time::{Duration, Instant, sleep};
 
 use crate::host_usart::HOST_DATA_READY;
 use crate::lidar_reader::DISTANCE_QUEUE;
+use crate::system_time::Ticker;
 
 pub type MotorPwmPin = PwmPin<TIM3, Channel1, PA6<Analog>>;
 
@@ -67,12 +68,16 @@ impl LidarMotorControl {
 struct MarkWaiter {}
 
 impl EventWaiter for MarkWaiter {
-    async fn wait(&self) {
+    fn drain(&self) {
+        let _ = WHEEL_MARK.try_read();
+    }
+
+    async fn wait(&self) -> Instant {
         WHEEL_MARK.read().await.expect("mark wait failed")
     }
 }
 
-static WHEEL_MARK: Mailbox<()> = Mailbox::new();
+static WHEEL_MARK: Mailbox<Instant> = Mailbox::new();
 
 #[interrupt]
 fn EXTI0_1() {
@@ -83,8 +88,11 @@ fn EXTI0_1() {
     exti.unpend(Event::Gpio1);
 
     if falling {
-        WHEEL_MARK.post(());
-        critical_section::with(|cs| DISTANCE_QUEUE.borrow_ref_mut(cs).set_zero_mark());
+        let now = critical_section::with(|cs| {
+            DISTANCE_QUEUE.borrow_ref_mut(cs).set_zero_mark();
+            Instant::from_ticks(Ticker::ticks_in_cs(cs))
+        });
+        WHEEL_MARK.post(now);
         HOST_DATA_READY.post(());
     }
 }

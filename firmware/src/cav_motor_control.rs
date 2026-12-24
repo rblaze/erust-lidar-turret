@@ -6,8 +6,7 @@ use crate::time::{Duration, Instant};
 use crate::types::EventWaiter;
 
 async fn get_mark_time<Mark: EventWaiter>(mark: &Mark) -> Instant {
-    mark.wait().await;
-    Instant::from_ticks(async_scheduler::now().await.ticks() as u64)
+    mark.wait().await
 }
 
 fn get_next_duty(duty: u16, actual_interval: Duration, desired_interval: Duration) -> u16 {
