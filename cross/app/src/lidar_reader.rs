@@ -1,3 +1,5 @@
+#[cfg(debug_assertions)]
+use core::cell::Cell;
 use core::cell::RefCell;
 
 use async_scheduler::sync::mailbox::Mailbox;
@@ -24,6 +26,7 @@ impl LidarReader {
     ) -> Self {
         Self::init_usart(&usart, rcc);
         Self::init_lidar(&usart);
+        Self::enable_rx(&usart);
 
         Self {}
     }
@@ -39,18 +42,26 @@ impl LidarReader {
             .write(|w| w.m1().clear_bit().m0().clear_bit().pce().disabled());
         // Set 1 stop bit
         usart.cr2().write(|w| w.stop().stop1());
-        // Set bit rate to 115200. Assume usart_presc=1, USART running at MCU clock.
-        let usart_div = rcc.sysclk().to_Hz() / 115200;
+        // Set bit rate to 115200, rounded to nearest integer.
+        // Assume usart_presc=1, USART running on PCLK.
+        let usart_div = (rcc.pclk().to_Hz() + 115200 / 2) / 115200;
         usart.brr().write(|w| w.brr().set(usart_div as u16));
-        // Enable RX FIFO
+        // Enable RX FIFO with 1/2 threshold (4 bytes / ~347 us headroom before ORE).
         usart.cr1().modify(|_, w| w.fifoen().enabled());
         usart
             .cr3()
-            .modify(|_, w| w.rxftie().enabled().rxftcfg().depth_7_8());
-        // Enable USART
+            .modify(|_, w| w.rxftie().enabled().rxftcfg().depth_1_2());
+        // Enable USART and transmitter; defer receiver and IRQ until lidar config completes.
         usart.cr1().modify(|_, w| w.ue().enabled());
-        // Enable transmitter and receiver.
-        usart.cr1().modify(|_, w| w.te().enabled().re().enabled());
+        usart.cr1().modify(|_, w| w.te().enabled());
+    }
+
+    fn enable_rx(usart: &USART2) {
+        usart.rqr().write(|w| w.rxfrq().discard());
+        usart
+            .icr()
+            .write(|w| w.orecf().clear().fecf().clear().ncf().clear());
+        usart.cr1().modify(|_, w| w.re().enabled());
 
         // Enable interrupts
         #[allow(unsafe_code)]
@@ -63,31 +74,38 @@ impl LidarReader {
         for b in cmd {
             while usart.isr().read().txe().is_full() {}
             usart.tdr().write(|w| w.tdr().set((*b).into()));
-            while usart.isr().read().tc().is_tx_not_complete() {}
         }
+        while usart.isr().read().tc().is_tx_not_complete() {}
     }
 
     fn init_lidar(usart: &USART2) {
-        // debug_rprintln!("reset lidar");
-        // Self::send_lidar_command(usart, &[0x5a, 4, 0x02, 0x00]);
-        debug_rprintln!("get version");
-        Self::send_lidar_command(usart, &[0x5a, 4, 0x01, 0x00]);
         debug_rprintln!("set freq");
-        Self::send_lidar_command(usart, &[0x5a, 6, 0x03, 0xfa, 0x00, 0x00]);
-        // debug_rprintln!("set format");
-        // Self::send_lidar_command(usart, &[0x5a, 5, 0x05, 0x01, 0x00]);
-        // debug_rprintln!("enable output");
-        // Self::send_lidar_command(usart, &[0x5a, 5, 0x07, 0x01, 0x00]);
+        // Set output frequency to 250 Hz (checksum = 0x5a + 0x06 + 0x03 + 0xfa + 0x00 = 0x5d).
+        Self::send_lidar_command(usart, &[0x5a, 0x06, 0x03, 0xfa, 0x00, 0x5d]);
     }
 
     pub async fn task(&mut self) -> Result<(), Error> {
         loop {
+            #[cfg(debug_assertions)]
+            let overruns = critical_section::with(|cs| {
+                let mut queue = DISTANCE_QUEUE.borrow_ref_mut(cs);
+                while queue.read_for_lidar().is_some() {
+                    // TODO: use lidar data
+                }
+                QUEUE_OVERRUNS.borrow(cs).replace(0)
+            });
+            #[cfg(not(debug_assertions))]
             critical_section::with(|cs| {
                 let mut queue = DISTANCE_QUEUE.borrow_ref_mut(cs);
                 while queue.read_for_lidar().is_some() {
                     // TODO: use lidar data
                 }
             });
+
+            #[cfg(debug_assertions)]
+            if overruns > 0 {
+                debug_rprintln!("lidar distance queue overruns: {}", overruns);
+            }
 
             LIDAR_UPDATE_EVENT.read().await?;
         }
@@ -97,23 +115,52 @@ impl LidarReader {
 pub static DISTANCE_QUEUE: Mutex<RefCell<DistanceQueue>> =
     Mutex::new(RefCell::new(DistanceQueue::new()));
 pub static LIDAR_UPDATE_EVENT: Mailbox<()> = Mailbox::new();
+#[cfg(debug_assertions)]
+static QUEUE_OVERRUNS: Mutex<Cell<u32>> = Mutex::new(Cell::new(0));
 
 #[interrupt]
 fn USART2() {
     #[allow(unsafe_code)]
     let usart = unsafe { USART2::steal() };
 
-    if usart.isr().read().rxft().is_reached() {
-        critical_section::with(|cs| {
-            let mut queue = DISTANCE_QUEUE.borrow_ref_mut(cs);
+    let isr = usart.isr().read();
+    let rx_error = isr.ore().bit_is_set() || isr.fe().bit_is_set() || isr.nf().bit_is_set();
+    if rx_error {
+        usart
+            .icr()
+            .write(|w| w.orecf().clear().fecf().clear().ncf().clear());
+    }
 
+    if rx_error || isr.rxft().is_reached() {
+        let (pushed, overrun) = critical_section::with(|cs| {
+            let mut queue = DISTANCE_QUEUE.borrow_ref_mut(cs);
+            if rx_error {
+                queue.reset_parser();
+            }
+
+            let mut pushed = false;
+            let mut overrun = false;
             while usart.isr().read().rxne().is_data_ready() {
                 let byte = (usart.rdr().read().rdr().bits() & 0xff) as u8;
-                if queue.push_byte(byte).expect("distance queue overrun") {
-                    LIDAR_UPDATE_EVENT.post(());
-                    HOST_DATA_READY.post(());
+                match queue.push_byte(byte) {
+                    Ok(true) => pushed = true,
+                    Ok(false) => {}
+                    Err(Error::QueueOverrun) => {
+                        #[cfg(debug_assertions)]
+                        QUEUE_OVERRUNS.borrow(cs).update(|c| c.wrapping_add(1));
+                        overrun = true;
+                    }
+                    Err(_) => {}
                 }
             }
+            (pushed, overrun)
         });
+
+        if pushed || overrun {
+            LIDAR_UPDATE_EVENT.post(());
+        }
+        if pushed {
+            HOST_DATA_READY.post(());
+        }
     }
 }
