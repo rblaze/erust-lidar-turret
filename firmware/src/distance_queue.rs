@@ -76,11 +76,19 @@ impl DistanceQueue {
             }
             LAST_POSITION => {
                 self.message[LAST_POSITION] = byte;
-                // Message is now fully read.
+                let checksum = self.message[..LAST_POSITION]
+                    .iter()
+                    .fold(0u8, |acc, &b| acc.wrapping_add(b));
+                if checksum != byte {
+                    self.resync_parser();
+                    return Ok(false);
+                }
+
+                // Message is now fully read and verified.
                 let amp = u16::from_le_bytes([self.message[4], self.message[5]]);
                 let distance = u16::from_le_bytes([self.message[2], self.message[3]]);
                 self.message_position = 0;
-                if amp < 100 || amp == 0xffff {
+                if amp < 100 || amp == 0xffff || distance == 0xffff {
                     self.append_datapoint(DataPoint::Unreliable)?;
                 } else {
                     let value = NonZeroU16::new(distance)
@@ -98,6 +106,27 @@ impl DistanceQueue {
         };
 
         Ok(distance_added)
+    }
+
+    /// Discards any partially parsed frame bytes (for example, after a UART error).
+    pub fn reset_parser(&mut self) {
+        self.message_position = 0;
+    }
+
+    fn resync_parser(&mut self) {
+        for i in 1..Self::MESSAGE_SIZE - 1 {
+            if self.message[i] == 0x59 && self.message[i + 1] == 0x59 {
+                self.message.copy_within(i.., 0);
+                self.message_position = Self::MESSAGE_SIZE - i;
+                return;
+            }
+        }
+        if self.message[Self::MESSAGE_SIZE - 1] == 0x59 {
+            self.message[0] = 0x59;
+            self.message_position = 1;
+        } else {
+            self.message_position = 0;
+        }
     }
 
     fn append_datapoint(&mut self, value: DataPoint) -> Result<(), Error> {
@@ -170,6 +199,15 @@ mod tests {
         DataPoint::Value(NonZeroU16::new(value).unwrap())
     }
 
+    fn make_packet(dist: u16, amp: u16, temp: u16) -> [u8; 9] {
+        let [dl, dh] = dist.to_le_bytes();
+        let [al, ah] = amp.to_le_bytes();
+        let [tl, th] = temp.to_le_bytes();
+        let mut packet = [0x59, 0x59, dl, dh, al, ah, tl, th, 0];
+        packet[8] = packet[..8].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        packet
+    }
+
     #[test]
     fn test_new_queue_empty() {
         let mut dq = DistanceQueue::new();
@@ -238,7 +276,7 @@ mod tests {
     #[test]
     fn test_valid_packet() {
         let mut dq = DistanceQueue::new();
-        let packet: [u8; 9] = [0x59, 0x59, 0x34, 0x12, 0x05, 0x06, 0x07, 0x08, 0x09];
+        let packet = make_packet(0x1234, 0x0605, 0x0807);
 
         // Send first 8 bytes
         for &b in &packet[..8] {
@@ -260,7 +298,7 @@ mod tests {
         assert_eq!(dq.push_byte(0x01), Ok(false));
 
         // Now send a valid packet
-        let packet: [u8; 9] = [0x59, 0x59, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+        let packet = make_packet(0x0201, 0x0403, 0x0605);
         for &b in &packet {
             dq.push_byte(b).unwrap();
         }
@@ -270,15 +308,15 @@ mod tests {
     #[test]
     fn test_payload_contains_header() {
         let mut dq = DistanceQueue::new();
-        // Send a packet where all bytes are 0x59 (both header and payload)
-        let packet: [u8; 9] = [0x59; 9];
+        // Send a packet where bytes 0..8 are 0x59 with a valid checksum (0x59 * 8 = 0x2C8).
+        let packet: [u8; 9] = [0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0xC8];
         for &b in &packet {
             dq.push_byte(b).unwrap();
         }
         assert_eq!(dq.read_for_lidar(), Some(Report::Value(0x5959)));
 
         // Send another normal packet to verify the parser works correctly afterwards
-        let packet2: [u8; 9] = [0x59, 0x59, 0x11, 0x22, 100, 0, 0, 0, 0];
+        let packet2 = make_packet(0x2211, 100, 0);
         for &b in &packet2 {
             dq.push_byte(b).unwrap();
         }
@@ -291,16 +329,14 @@ mod tests {
 
         // Fill the queue to capacity (127 items)
         for i in 1..=127 {
-            let low = (i & 0xFF) as u8;
-            let high = ((i >> 8) & 0xFF) as u8;
-            let packet: [u8; 9] = [0x59, 0x59, low, high, 100, 0, 0, 0, 0];
+            let packet = make_packet(i, 100, 0);
             for &b in &packet {
                 dq.push_byte(b).unwrap();
             }
         }
 
         // The 128th packet should cause an overrun on its final byte
-        let overrun_packet: [u8; 9] = [0x59, 0x59, 0x80, 0x00, 100, 0, 0, 0, 0];
+        let overrun_packet = make_packet(0x0080, 100, 0);
         for &b in &overrun_packet[..8] {
             assert_eq!(dq.push_byte(b), Ok(false));
         }
@@ -442,7 +478,7 @@ mod tests {
     fn test_unreliable_datapoint() {
         let mut dq = DistanceQueue::new();
         // Low amplitude (< 100) -> Unreliable
-        let low_amp_packet: [u8; 9] = [0x59, 0x59, 0x10, 0x00, 99, 0, 0, 0, 0];
+        let low_amp_packet = make_packet(0x0010, 99, 0);
         for &b in &low_amp_packet {
             dq.push_byte(b).unwrap();
         }
@@ -450,7 +486,7 @@ mod tests {
         assert_eq!(dq.read_for_host_usart(), Some(Report::Unreliable));
 
         // Amplitude == 0xffff -> Unreliable
-        let max_amp_packet: [u8; 9] = [0x59, 0x59, 0x10, 0x00, 0xff, 0xff, 0, 0, 0];
+        let max_amp_packet = make_packet(0x0010, 0xffff, 0);
         for &b in &max_amp_packet {
             dq.push_byte(b).unwrap();
         }
@@ -458,11 +494,85 @@ mod tests {
         assert_eq!(dq.read_for_host_usart(), Some(Report::Unreliable));
 
         // Zero distance -> Unreliable
-        let zero_dist_packet: [u8; 9] = [0x59, 0x59, 0x00, 0x00, 100, 0, 0, 0, 0];
+        let zero_dist_packet = make_packet(0x0000, 100, 0);
         for &b in &zero_dist_packet {
             dq.push_byte(b).unwrap();
         }
         assert_eq!(dq.read_for_lidar(), Some(Report::Unreliable));
         assert_eq!(dq.read_for_host_usart(), Some(Report::Unreliable));
+    }
+
+    #[test]
+    fn test_checksum_mismatch_rejected() {
+        let mut dq = DistanceQueue::new();
+        let mut packet = make_packet(0x1234, 200, 0);
+        packet[8] = packet[8].wrapping_add(1);
+
+        for &b in &packet {
+            assert_eq!(dq.push_byte(b), Ok(false));
+        }
+        assert_eq!(dq.read_for_lidar(), None);
+        assert_eq!(dq.read_for_host_usart(), None);
+    }
+
+    #[test]
+    fn test_resync_after_triple_header_byte() {
+        let mut dq = DistanceQueue::new();
+        let valid = make_packet(0x1234, 100, 0);
+
+        // Leading stray 0x59 causes the parser to lock onto [0x59, 0x59, 0x59, ...].
+        assert_eq!(dq.push_byte(0x59), Ok(false));
+        for &b in &valid[..valid.len() - 1] {
+            assert_eq!(dq.push_byte(b), Ok(false));
+        }
+        assert_eq!(dq.push_byte(valid[valid.len() - 1]), Ok(true));
+        assert_eq!(dq.read_for_lidar(), Some(Report::Value(0x1234)));
+    }
+
+    #[test]
+    fn test_resync_trailing_header_byte() {
+        let mut dq = DistanceQueue::new();
+        // Corrupt packet whose 9th byte is 0x59 (start of next frame).
+        let corrupt: [u8; 9] = [0x59, 0x59, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x59];
+        for &b in &corrupt {
+            assert_eq!(dq.push_byte(b), Ok(false));
+        }
+
+        // Send remaining 8 bytes of the following valid frame.
+        let valid = make_packet(0x0456, 300, 0);
+        for &b in &valid[1..valid.len() - 1] {
+            assert_eq!(dq.push_byte(b), Ok(false));
+        }
+        assert_eq!(dq.push_byte(valid[valid.len() - 1]), Ok(true));
+        assert_eq!(dq.read_for_lidar(), Some(Report::Value(0x0456)));
+    }
+
+    #[test]
+    fn test_max_distance_unreliable() {
+        let mut dq = DistanceQueue::new();
+        let packet = make_packet(0xffff, 500, 0);
+        for &b in &packet {
+            dq.push_byte(b).unwrap();
+        }
+        assert_eq!(dq.read_for_lidar(), Some(Report::Unreliable));
+        assert_eq!(dq.read_for_host_usart(), Some(Report::Unreliable));
+    }
+
+    #[test]
+    fn test_reset_parser_discards_partial_frame() {
+        let mut dq = DistanceQueue::new();
+        let partial = make_packet(0x0111, 200, 0);
+        for &b in &partial[..5] {
+            assert_eq!(dq.push_byte(b), Ok(false));
+        }
+
+        dq.reset_parser();
+
+        let valid = make_packet(0x0222, 200, 0);
+        for &b in &valid[..valid.len() - 1] {
+            assert_eq!(dq.push_byte(b), Ok(false));
+        }
+        assert_eq!(dq.push_byte(valid[valid.len() - 1]), Ok(true));
+        assert_eq!(dq.read_for_lidar(), Some(Report::Value(0x0222)));
     }
 }
