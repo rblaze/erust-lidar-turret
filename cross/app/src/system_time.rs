@@ -50,8 +50,8 @@ impl Ticker {
     }
 
     // Get sysclk ticks for precise timers
-    #[allow(unsafe_code, unused)]
-    pub unsafe fn systicks(cs: CriticalSection) -> u64 {
+    #[allow(unused)]
+    pub fn systicks(cs: CriticalSection) -> u64 {
         let reload = SYST::get_reload() as u64;
         let period = reload + 1;
         let mut ticks = TICKS.borrow(cs).get();
