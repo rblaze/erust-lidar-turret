@@ -3,7 +3,7 @@ use core::cell::Cell;
 use core::cell::RefCell;
 
 use async_scheduler::sync::mailbox::Mailbox;
-use critical_section::Mutex;
+use critical_section::{CriticalSection, Mutex};
 use firmware::distance_queue::DistanceQueue;
 use rtt_target::debug_rprintln;
 use stm32g0_hal::gpio::Alternate;
@@ -12,10 +12,13 @@ use stm32g0_hal::pac::{Interrupt, NVIC, USART2, interrupt};
 use stm32g0_hal::rcc::{Rcc, ResetEnable};
 
 use firmware::error::Error;
+use firmware::time::{Duration, sleep};
 
 use crate::host_usart::HOST_DATA_READY;
 
-pub struct LidarReader {}
+pub struct LidarReader {
+    usart: USART2,
+}
 
 impl LidarReader {
     pub fn new(
@@ -25,10 +28,8 @@ impl LidarReader {
         rcc: &mut Rcc,
     ) -> Self {
         Self::init_usart(&usart, rcc);
-        Self::init_lidar(&usart);
-        Self::enable_rx(&usart);
 
-        Self {}
+        Self { usart }
     }
 
     fn init_usart(usart: &USART2, rcc: &mut Rcc) {
@@ -57,7 +58,6 @@ impl LidarReader {
     }
 
     fn enable_rx(usart: &USART2) {
-        usart.rqr().write(|w| w.rxfrq().discard());
         usart
             .icr()
             .write(|w| w.orecf().clear().fecf().clear().ncf().clear());
@@ -85,24 +85,19 @@ impl LidarReader {
     }
 
     pub async fn task(&mut self) -> Result<(), Error> {
+        // Allow TF-Luna to finish cold boot before configuring output frequency.
+        sleep(Duration::from_millis(200)).await;
+        Self::init_lidar(&self.usart);
+        Self::enable_rx(&self.usart);
+
         loop {
-            #[cfg(debug_assertions)]
             let overruns = critical_section::with(|cs| {
                 let mut queue = DISTANCE_QUEUE.borrow_ref_mut(cs);
                 while queue.read_for_lidar().is_some() {
                     // TODO: use lidar data
                 }
-                QUEUE_OVERRUNS.borrow(cs).replace(0)
+                take_overruns(cs)
             });
-            #[cfg(not(debug_assertions))]
-            critical_section::with(|cs| {
-                let mut queue = DISTANCE_QUEUE.borrow_ref_mut(cs);
-                while queue.read_for_lidar().is_some() {
-                    // TODO: use lidar data
-                }
-            });
-
-            #[cfg(debug_assertions)]
             if overruns > 0 {
                 debug_rprintln!("lidar distance queue overruns: {}", overruns);
             }
@@ -118,49 +113,81 @@ pub static LIDAR_UPDATE_EVENT: Mailbox<()> = Mailbox::new();
 #[cfg(debug_assertions)]
 static QUEUE_OVERRUNS: Mutex<Cell<u32>> = Mutex::new(Cell::new(0));
 
+#[cfg(debug_assertions)]
+fn record_overrun(cs: CriticalSection) -> bool {
+    let count = QUEUE_OVERRUNS.borrow(cs).get().wrapping_add(1);
+    QUEUE_OVERRUNS.borrow(cs).set(count);
+    count.is_multiple_of(64)
+}
+
+#[cfg(not(debug_assertions))]
+fn record_overrun(_cs: CriticalSection) -> bool {
+    false
+}
+
+#[cfg(debug_assertions)]
+fn take_overruns(cs: CriticalSection) -> u32 {
+    QUEUE_OVERRUNS.borrow(cs).replace(0)
+}
+
+#[cfg(not(debug_assertions))]
+fn take_overruns(_cs: CriticalSection) -> u32 {
+    0
+}
+
+fn drain_rx_fifo(usart: &USART2, queue: &mut DistanceQueue, cs: CriticalSection) -> (bool, bool) {
+    let mut pushed = false;
+    let mut notify_overrun = false;
+
+    loop {
+        let isr = usart.isr().read();
+        if !isr.rxne().is_data_ready() {
+            break;
+        }
+        if isr.fe().bit_is_set() || isr.nf().bit_is_set() {
+            usart.icr().write(|w| w.fecf().clear().ncf().clear());
+            let _ = usart.rdr().read();
+            queue.reset_parser();
+            continue;
+        }
+
+        let byte = (usart.rdr().read().rdr().bits() & 0xff) as u8;
+        match queue.push_byte(byte) {
+            Ok(true) => pushed = true,
+            Err(Error::QueueOverrun) => notify_overrun |= record_overrun(cs),
+            Ok(false) | Err(_) => {}
+        }
+    }
+
+    (pushed, notify_overrun)
+}
+
 #[interrupt]
 fn USART2() {
     #[allow(unsafe_code)]
     let usart = unsafe { USART2::steal() };
 
     let isr = usart.isr().read();
-    let rx_error = isr.ore().bit_is_set() || isr.fe().bit_is_set() || isr.nf().bit_is_set();
-    if rx_error {
-        usart
-            .icr()
-            .write(|w| w.orecf().clear().fecf().clear().ncf().clear());
+    let overrun = isr.ore().bit_is_set();
+    if !overrun && !isr.rxft().is_reached() {
+        return;
+    }
+    if overrun {
+        usart.icr().write(|w| w.orecf().clear());
     }
 
-    if rx_error || isr.rxft().is_reached() {
-        let (pushed, overrun) = critical_section::with(|cs| {
-            let mut queue = DISTANCE_QUEUE.borrow_ref_mut(cs);
-            if rx_error {
-                queue.reset_parser();
-            }
-
-            let mut pushed = false;
-            let mut overrun = false;
-            while usart.isr().read().rxne().is_data_ready() {
-                let byte = (usart.rdr().read().rdr().bits() & 0xff) as u8;
-                match queue.push_byte(byte) {
-                    Ok(true) => pushed = true,
-                    Ok(false) => {}
-                    Err(Error::QueueOverrun) => {
-                        #[cfg(debug_assertions)]
-                        QUEUE_OVERRUNS.borrow(cs).update(|c| c.wrapping_add(1));
-                        overrun = true;
-                    }
-                    Err(_) => {}
-                }
-            }
-            (pushed, overrun)
-        });
-
-        if pushed || overrun {
-            LIDAR_UPDATE_EVENT.post(());
+    let (pushed, notify_overrun) = critical_section::with(|cs| {
+        let mut queue = DISTANCE_QUEUE.borrow_ref_mut(cs);
+        if overrun {
+            queue.reset_parser();
         }
-        if pushed {
-            HOST_DATA_READY.post(());
-        }
+        drain_rx_fifo(&usart, &mut queue, cs)
+    });
+
+    if pushed || notify_overrun {
+        LIDAR_UPDATE_EVENT.post(());
+    }
+    if pushed {
+        HOST_DATA_READY.post(());
     }
 }
