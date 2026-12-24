@@ -40,6 +40,7 @@ pub struct CavMotorControl<SpeedControl, Mark> {
     min_duty: u16,
     max_duty: u16,
     duty: u16,
+    full_duty_stalls: u8,
     mark: Mark,
     speed_control: SpeedControl,
 }
@@ -51,6 +52,7 @@ where
     Error: From<SpeedControl::Error>,
 {
     const ROTATIONS_TO_AVERAGE: u32 = 2;
+    const MAX_FULL_DUTY_STALLS: u8 = 2;
 
     pub fn new(
         desired_interval: Duration,
@@ -66,13 +68,25 @@ where
             min_duty,
             max_duty,
             duty: initial_duty.clamp(min_duty, max_duty),
+            full_duty_stalls: 0,
             mark,
             speed_control,
         }
     }
 
     fn handle_stall(&mut self) -> Result<(), Error> {
-        self.duty = bump_duty_for_stall(self.duty, self.max_duty);
+        if self.duty >= self.max_duty {
+            self.full_duty_stalls = self.full_duty_stalls.saturating_add(1);
+            if self.full_duty_stalls >= Self::MAX_FULL_DUTY_STALLS {
+                debug_rprintln!("motor stall unrecoverable at full duty, stopping");
+                self.duty = 0;
+                self.speed_control.set_duty_cycle(0)?;
+                return Err(Error::MotorStall);
+            }
+        } else {
+            self.full_duty_stalls = 0;
+            self.duty = bump_duty_for_stall(self.duty, self.max_duty);
+        }
         debug_rprintln!("motor stall timeout, raising duty to {}", self.duty);
         self.speed_control.set_duty_cycle(self.duty)?;
         Ok(())
@@ -81,6 +95,7 @@ where
     async fn acquire_mark(&mut self) -> Result<Instant, Error> {
         loop {
             if let Some(mark_time) = timeout(self.stall_timeout, self.mark.wait()).await {
+                self.full_duty_stalls = 0;
                 return Ok(mark_time);
             }
             self.handle_stall()?;
@@ -91,12 +106,15 @@ where
         let mut mark_time = None;
         for _ in 0..Self::ROTATIONS_TO_AVERAGE {
             // Average ROTATIONS_TO_AVERAGE marks to reduce speed-measurement jitter.
-            mark_time = Some(timeout(self.stall_timeout, self.mark.wait()).await?);
+            let t = timeout(self.stall_timeout, self.mark.wait()).await?;
+            self.full_duty_stalls = 0;
+            mark_time = Some(t);
         }
         mark_time
     }
 
     pub async fn run(&mut self) -> Result<(), Error> {
+        self.speed_control.set_duty_cycle(self.duty)?;
         self.mark.drain();
         let mut last_mark_time = self.acquire_mark().await?;
 
@@ -334,8 +352,41 @@ mod tests {
         }
 
         assert_eq!(drained.get(), 1);
-        assert!(count.get() >= 2);
-        assert_eq!(writes.borrow()[0], 600);
+        assert!(count.get() >= 3);
+        assert_eq!(writes.borrow()[0], 500);
         assert_eq!(writes.borrow()[1], 600);
+        assert_eq!(writes.borrow()[2], 600);
+    }
+
+    #[test]
+    fn test_control_loop_stops_motor_on_unrecoverable_stall() {
+        let env = SimEnv::default();
+        let mbox = Mailbox::new();
+        let drained = Cell::new(0);
+        let writes = RefCell::new([0u16; 8]);
+        let count = Cell::new(0);
+        let mut result = Ok(());
+
+        {
+            let pwm = MockPwm {
+                max_duty: 1000,
+                writes: &writes,
+                count: &count,
+            };
+            let waiter = MockWaiter {
+                mbox: &mbox,
+                drained: &drained,
+            };
+            let mut ctrl_loop = CavMotorControl::new(Duration::from_secs(1), 800, waiter, pwm);
+            let ctrl = pin!(async {
+                result = ctrl_loop.run().await;
+            });
+
+            LocalExecutor::new(&env).run([ctrl]);
+        }
+
+        assert_eq!(result, Err(Error::MotorStall));
+        assert_eq!(count.get(), 5);
+        assert_eq!(writes.borrow()[..5], [800, 900, 1000, 1000, 0]);
     }
 }

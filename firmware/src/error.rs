@@ -10,6 +10,8 @@ pub enum Error {
     Mailbox(#[from] async_scheduler::mailbox::Error),
     #[error("Stepper homing timed out")]
     HomingTimeout,
+    #[error("Lidar motor stalled")]
+    MotorStall,
     #[error("Queue overrun")]
     QueueOverrun,
 }
