@@ -20,11 +20,13 @@ use rtt_target::debug_rprintln;
 use rtt_target::rtt_init_print;
 use stm32g0_hal::gpio::GpioExt;
 #[cfg(debug_assertions)]
-use stm32g0_hal::pac::DBG;
-use stm32g0_hal::pac::{CorePeripherals, DMA1, Peripherals};
+use stm32g0_hal::pac::{DBG, DMA1};
+use stm32g0_hal::pac::{CorePeripherals, Peripherals};
 use stm32g0_hal::pwr::PwrExt;
 use stm32g0_hal::rcc::config::{Config, Prescaler};
-use stm32g0_hal::rcc::{RccExt, ResetEnable};
+use stm32g0_hal::rcc::RccExt;
+#[cfg(debug_assertions)]
+use stm32g0_hal::rcc::ResetEnable;
 use stm32g0_hal::timer::TimerExt;
 
 use firmware::error::Error;
@@ -91,15 +93,10 @@ fn main() -> ! {
             HertzU32::Hz(1),
         );
 
-        DMA1::enable(&mut rcc);
-        DMA1::reset(&mut rcc);
-
         let host_usart = host_usart::HostUsart::new(
             gpiob.pb10.into_alternate(),
             gpiob.pb11.into_alternate(),
             dp.USART3,
-            &dp.DMA1,
-            &dp.DMAMUX,
             &mut rcc,
         );
 

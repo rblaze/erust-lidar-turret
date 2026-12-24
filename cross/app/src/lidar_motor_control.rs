@@ -11,7 +11,7 @@ use stm32g0_hal::timer::{Channel1, PwmPin};
 use firmware::error::Error;
 use firmware::time::{Duration, sleep};
 
-use crate::host_usart::HOST_USART_EVENT;
+use crate::host_usart::HOST_DATA_READY;
 use crate::lidar_reader::DISTANCE_QUEUE;
 
 pub type MotorPwmPin = PwmPin<TIM3, Channel1, PA6<Analog>>;
@@ -85,6 +85,6 @@ fn EXTI0_1() {
     if falling {
         WHEEL_MARK.post(());
         critical_section::with(|cs| DISTANCE_QUEUE.borrow_ref_mut(cs).set_zero_mark());
-        HOST_USART_EVENT.post(());
+        HOST_DATA_READY.post(());
     }
 }

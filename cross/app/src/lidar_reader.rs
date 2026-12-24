@@ -11,7 +11,7 @@ use stm32g0_hal::rcc::{Rcc, ResetEnable};
 
 use firmware::error::Error;
 
-use crate::host_usart::HOST_USART_EVENT;
+use crate::host_usart::HOST_DATA_READY;
 
 pub struct LidarReader {}
 
@@ -111,7 +111,7 @@ fn USART2() {
                 let byte = (usart.rdr().read().rdr().bits() & 0xff) as u8;
                 if queue.push_byte(byte).expect("distance queue overrun") {
                     LIDAR_UPDATE_EVENT.post(());
-                    HOST_USART_EVENT.post(());
+                    HOST_DATA_READY.post(());
                 }
             }
         });
