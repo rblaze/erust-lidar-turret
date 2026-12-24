@@ -19,14 +19,14 @@ use rtt_target::debug_rprintln;
 #[cfg(debug_assertions)]
 use rtt_target::rtt_init_print;
 use stm32g0_hal::gpio::GpioExt;
+use stm32g0_hal::pac::{CorePeripherals, Peripherals};
 #[cfg(debug_assertions)]
 use stm32g0_hal::pac::{DBG, DMA1};
-use stm32g0_hal::pac::{CorePeripherals, Peripherals};
 use stm32g0_hal::pwr::PwrExt;
-use stm32g0_hal::rcc::config::{Config, Prescaler};
 use stm32g0_hal::rcc::RccExt;
 #[cfg(debug_assertions)]
 use stm32g0_hal::rcc::ResetEnable;
+use stm32g0_hal::rcc::config::{Config, Prescaler};
 use stm32g0_hal::timer::TimerExt;
 
 use firmware::error::Error;

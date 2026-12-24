@@ -48,7 +48,11 @@ mod tests {
     struct SimEnv(AtomicI64);
 
     impl Environment for SimEnv {
-        fn wait_for_event_with_deadline(&self, event: &AtomicBool, tick: Option<async_scheduler::time::Instant>) {
+        fn wait_for_event_with_deadline(
+            &self,
+            event: &AtomicBool,
+            tick: Option<async_scheduler::time::Instant>,
+        ) {
             if !event.load(Ordering::Acquire)
                 && let Some(deadline) = tick
             {
