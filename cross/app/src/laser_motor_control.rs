@@ -104,7 +104,7 @@ const HOMING_MAX_STEPS: i32 = TOTAL_STEPS + 64;
 /// Stops `TIM6` and drives all stepper phase pins (`PA8..PA11`) low without borrowing `STATE`.
 ///
 /// Intended for panic shutdown after interrupts are disabled.
-#[allow(dead_code, unsafe_code)]
+#[allow(unsafe_code)]
 pub fn emergency_stop() {
     let rcc = unsafe { RCC::steal() };
     if rcc.apbenr1().read().tim6en().bit_is_set() {

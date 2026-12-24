@@ -14,7 +14,7 @@ use core::pin::pin;
 
 use async_scheduler::executor::LocalExecutor;
 use cortex_m_rt::entry;
-use fugit::HertzU32;
+use fugit::HertzU64;
 use rtt_target::debug_rprintln;
 #[cfg(debug_assertions)]
 use rtt_target::rtt_init_print;
@@ -38,10 +38,22 @@ use crate::system_time::Ticker;
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    cortex_m::interrupt::disable();
+    lidar_motor_control::emergency_stop();
+    laser_motor_control::emergency_stop();
+
     debug_rprintln!("{}", info);
 
-    cortex_m::asm::bkpt();
-    cortex_m::asm::udf();
+    #[cfg(debug_assertions)]
+    {
+        cortex_m::asm::bkpt();
+        loop {
+            cortex_m::asm::wfi();
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    cortex_m::peripheral::SCB::sys_reset();
 }
 
 async fn panic_if_exited<F: core::future::Future<Output: core::fmt::Debug>>(f: F) {
@@ -60,13 +72,12 @@ fn main() -> ! {
         let mut dp = Peripherals::take().ok_or(Error::AlreadyTaken)?;
 
         let mut pwr = dp.PWR.constrain(&mut dp.RCC);
-        // Set clock to 16MHz.
-        // Check I2C clock requirements (RM0444 32.4.4) before lowering.
-        let clocks = Config::sysclk_hsi(Prescaler::Div1).enable_lsi();
+        // Run SYSCLK from HSI16 at 16 MHz.
+        let clocks = Config::sysclk_hsi(Prescaler::Div1);
         let mut rcc = dp.RCC.constrain(clocks, &mut pwr, &mut dp.FLASH);
 
-        // Keep FCLK/HCLK running in Stop mode so SWD stays attached under `--features debug-stop`,
-        // and enable DMA1 so SRAM stays clocked for RTT in Sleep mode (RM0444 §40.9.1,
+        // Keep FCLK/HCLK running in Stop mode so SWD stays attached, and enable DMA1 so SRAM
+        // stays clocked for RTT in Sleep mode (RM0444 §40.9.1,
         // https://github.com/probe-rs/probe-rs/issues/350).
         #[cfg(debug_assertions)]
         {
@@ -84,13 +95,13 @@ fn main() -> ! {
         let mut exti = dp.EXTI;
 
         // Set PWM cycle to 10000 Hz to reduce power noise
-        let max_duty = (rcc.sysclk().to_Hz() / 10000).clamp(0, u16::MAX as u32);
+        let max_duty = (rcc.tim_pclk().to_Hz() / 10000).clamp(2, u16::MAX as u32);
         let motor_pwm = dp.TIM3.constrain().pwm(0, max_duty as u16, &mut rcc);
         let motor_control = LidarMotorControl::new(
             motor_pwm.ch1.bind_pin(gpioa.pa6),
             gpioa.pa1.into_floating_input(),
             &mut exti,
-            HertzU32::Hz(1),
+            HertzU64::Hz(1),
         );
 
         let host_usart = host_usart::HostUsart::new(

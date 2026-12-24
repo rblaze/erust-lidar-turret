@@ -1,11 +1,11 @@
 use async_scheduler::sync::mailbox::Mailbox;
 use embedded_hal::pwm::SetDutyCycle;
 use firmware::types::EventWaiter;
-use fugit::HertzU32;
+use fugit::HertzU64;
 use stm32g0_hal::exti::{Event, ExtiExt};
 use stm32g0_hal::gpio::gpioa::{PA1, PA6};
 use stm32g0_hal::gpio::{Analog, Floating, Input, SignalEdge};
-use stm32g0_hal::pac::{EXTI, Interrupt, NVIC, TIM3, interrupt};
+use stm32g0_hal::pac::{EXTI, GPIOA, Interrupt, NVIC, RCC, TIM3, interrupt};
 use stm32g0_hal::timer::{Channel1, PwmPin};
 
 use firmware::error::Error;
@@ -27,13 +27,13 @@ impl LidarMotorControl {
         motor_pin: MotorPwmPin,
         mark_pin: PA1<Input<Floating>>,
         exti: &mut EXTI,
-        target_rpm: HertzU32,
+        target_freq: HertzU64,
     ) -> Self {
         Self::init_speed_timer(mark_pin, exti);
 
         Self {
             motor_pin,
-            target_interval: fugit::HertzU64::from_raw(u64::from(target_rpm.to_Hz())).to_duration(),
+            target_interval: target_freq.to_duration(),
         }
     }
 
@@ -62,6 +62,22 @@ impl LidarMotorControl {
             &mut self.motor_pin,
         )
         .await
+    }
+}
+
+/// Disables `TIM3` channel 1 PWM and drives `PA6` low during panic shutdown.
+#[allow(unsafe_code)]
+pub fn emergency_stop() {
+    let rcc = unsafe { RCC::steal() };
+    if rcc.apbenr1().read().tim3en().bit_is_set() {
+        let tim3 = unsafe { TIM3::steal() };
+        tim3.ccer().modify(|_, w| w.cc1e().disabled());
+        tim3.cr1().modify(|_, w| w.cen().disabled());
+    }
+    if rcc.iopenr().read().gpioaen().bit_is_set() {
+        let gpioa = unsafe { GPIOA::steal() };
+        gpioa.bsrr().write(|w| w.br6().reset());
+        gpioa.moder().modify(|_, w| w.mode6().output());
     }
 }
 
