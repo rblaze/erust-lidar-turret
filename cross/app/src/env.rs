@@ -28,13 +28,13 @@ impl Environment for Env {
             "calling wait_for_event_with_deadline() in interrupt handler"
         );
 
-        critical_section::with(|_| {
+        critical_section::with(|cs| {
             if event.load(Ordering::Acquire) {
                 return;
             }
 
             if let Some(deadline) = tick
-                && deadline <= self.ticks()
+                && deadline <= async_scheduler::time::Instant::new(Ticker::ticks_in_cs(cs) as i64)
             {
                 return;
             }

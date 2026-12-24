@@ -32,7 +32,7 @@ impl LidarMotorControl {
 
         Self {
             motor_pin,
-            target_interval: target_rpm.to_duration(),
+            target_interval: fugit::HertzU64::from_raw(u64::from(target_rpm.to_Hz())).to_duration(),
         }
     }
 
