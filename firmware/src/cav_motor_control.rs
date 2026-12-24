@@ -2,63 +2,154 @@ use embedded_hal::pwm::SetDutyCycle;
 use rtt_target::debug_rprintln;
 
 use crate::error::Error;
-use crate::time::{Duration, Instant};
+use crate::time::{Duration, Instant, timeout};
 use crate::types::EventWaiter;
 
-async fn get_mark_time<Mark: EventWaiter>(mark: &Mark) -> Instant {
-    mark.wait().await
+fn bump_duty_for_stall(duty: u16, max_duty: u16) -> u16 {
+    let step = (max_duty / 10).max(1);
+    duty.saturating_add(step).min(max_duty)
 }
 
-fn get_next_duty(duty: u16, actual_interval: Duration, desired_interval: Duration) -> u16 {
-    let error = actual_interval.as_secs_f32() / desired_interval.as_secs_f32();
-    (duty as f32 * error.clamp(0.95, 1.05)) as u16
-}
-
-pub async fn control_loop<SpeedControl, Mark>(
+fn get_next_duty(
+    duty: u16,
+    actual_interval: Duration,
     desired_interval: Duration,
-    initial_duty: u16,
+    min_duty: u16,
+    max_duty: u16,
+) -> u16 {
+    let actual = actual_interval.as_ticks();
+    let desired = desired_interval.as_ticks();
+    if desired == 0 {
+        return duty.clamp(min_duty, max_duty);
+    }
+
+    // Clamp ratio actual / desired to [0.95, 1.05] in fixed-point (scale = 1000).
+    let ratio_milli = ((actual.saturating_mul(1000) + desired / 2) / desired).clamp(950, 1050);
+    let mut next = (u64::from(duty) * ratio_milli + 500) / 1000;
+    // Guarantee upward progress at max +5% clamp even for very small duty values (< 10).
+    if ratio_milli == 1050 && next == u64::from(duty) {
+        next += 1;
+    }
+    (next as u16).clamp(min_duty, max_duty)
+}
+
+#[derive(Debug)]
+pub struct CavMotorControl<SpeedControl, Mark> {
+    desired_interval: Duration,
+    stall_timeout: Duration,
+    min_duty: u16,
+    max_duty: u16,
+    duty: u16,
     mark: Mark,
-    speed_control: &mut SpeedControl,
-) -> Result<(), Error>
+    speed_control: SpeedControl,
+}
+
+impl<SpeedControl, Mark> CavMotorControl<SpeedControl, Mark>
 where
     SpeedControl: SetDutyCycle,
     Mark: EventWaiter,
     Error: From<SpeedControl::Error>,
 {
     const ROTATIONS_TO_AVERAGE: u32 = 2;
-    let max_duty = speed_control.max_duty_cycle();
-    let mut duty = initial_duty;
-    let mut last_mark_time = get_mark_time(&mark).await;
 
-    loop {
-        for _ in 1..ROTATIONS_TO_AVERAGE {
-            // Use average of ROTATIONS_TO_AVERAGE marks to reduce jitter
-            // in the speed measurement.
-            get_mark_time(&mark).await;
-        }
-        let mark_time = get_mark_time(&mark).await;
-        let actual_interval = (mark_time - last_mark_time) / ROTATIONS_TO_AVERAGE;
-
-        // Clamp changes to 5% to avoid overshooting and oscillation.
-        duty = get_next_duty(duty, actual_interval, desired_interval).clamp(0, max_duty);
-
-        debug_rprintln!(
-            "actual: {}, desired: {}, duty: {}",
-            actual_interval,
+    pub fn new(
+        desired_interval: Duration,
+        initial_duty: u16,
+        mark: Mark,
+        speed_control: SpeedControl,
+    ) -> Self {
+        let max_duty = speed_control.max_duty_cycle();
+        let min_duty = (max_duty / 20).max(1);
+        Self {
             desired_interval,
-            duty
-        );
+            stall_timeout: desired_interval * 3,
+            min_duty,
+            max_duty,
+            duty: initial_duty.clamp(min_duty, max_duty),
+            mark,
+            speed_control,
+        }
+    }
 
-        speed_control.set_duty_cycle(duty)?;
+    fn handle_stall(&mut self) -> Result<(), Error> {
+        self.duty = bump_duty_for_stall(self.duty, self.max_duty);
+        debug_rprintln!("motor stall timeout, raising duty to {}", self.duty);
+        self.speed_control.set_duty_cycle(self.duty)?;
+        Ok(())
+    }
 
-        // Wait one mark before measuring again to let the motor speed stabilize
-        // after changing the duty cycle.
-        last_mark_time = get_mark_time(&mark).await;
+    async fn acquire_mark(&mut self) -> Result<Instant, Error> {
+        loop {
+            if let Some(mark_time) = timeout(self.stall_timeout, self.mark.wait()).await {
+                return Ok(mark_time);
+            }
+            self.handle_stall()?;
+        }
+    }
+
+    async fn measure_end_mark(&mut self) -> Option<Instant> {
+        let mut mark_time = None;
+        for _ in 0..Self::ROTATIONS_TO_AVERAGE {
+            // Average ROTATIONS_TO_AVERAGE marks to reduce speed-measurement jitter.
+            mark_time = Some(timeout(self.stall_timeout, self.mark.wait()).await?);
+        }
+        mark_time
+    }
+
+    pub async fn run(&mut self) -> Result<(), Error> {
+        self.mark.drain();
+        let mut last_mark_time = self.acquire_mark().await?;
+
+        loop {
+            let Some(mark_time) = self.measure_end_mark().await else {
+                self.handle_stall()?;
+                last_mark_time = self.acquire_mark().await?;
+                continue;
+            };
+
+            let Some(elapsed) = mark_time.checked_duration_since(last_mark_time) else {
+                last_mark_time = mark_time;
+                continue;
+            };
+            let actual_interval = elapsed / Self::ROTATIONS_TO_AVERAGE;
+
+            // Clamp changes to 5% to avoid overshooting and oscillation.
+            self.duty = get_next_duty(
+                self.duty,
+                actual_interval,
+                self.desired_interval,
+                self.min_duty,
+                self.max_duty,
+            );
+
+            debug_rprintln!(
+                "actual: {}, desired: {}, duty: {}",
+                actual_interval,
+                self.desired_interval,
+                self.duty
+            );
+
+            self.speed_control.set_duty_cycle(self.duty)?;
+
+            // Wait one mark before measuring again to let motor speed stabilize.
+            last_mark_time = self.acquire_mark().await?;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use core::cell::{Cell, RefCell};
+    use core::convert::Infallible;
+    use core::pin::pin;
+    use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+
+    use async_scheduler::executor::{Environment, LocalExecutor};
+    use async_scheduler::sync::mailbox::Mailbox;
+    use embedded_hal::pwm::ErrorType;
+
+    use crate::time::sleep;
+
     use super::*;
 
     #[test]
@@ -67,10 +158,7 @@ mod tests {
         let actual_interval = Duration::from_millis(1030);
         let duty = 10000;
 
-        let next_duty = get_next_duty(duty, actual_interval, desired_interval);
-        // Actual RPM is 0.9708
-        // Desired RPM is 1
-        // Duty factor is 1.03
+        let next_duty = get_next_duty(duty, actual_interval, desired_interval, 1, 20000);
         assert_eq!(next_duty, 10300);
     }
 
@@ -80,21 +168,24 @@ mod tests {
         let actual_interval = Duration::from_millis(970);
         let duty = 10000;
 
-        let next_duty = get_next_duty(duty, actual_interval, desired_interval);
-        // Actual RPM is 1.0309
-        // Desired RPM is 1
-        // Duty factor is 0.97
+        let next_duty = get_next_duty(duty, actual_interval, desired_interval, 1, 20000);
         assert_eq!(next_duty, 9700);
     }
 
     #[test]
     fn test_duty_no_change() {
         let desired_interval = Duration::from_secs(1);
-        let actual_interval = Duration::from_millis(1001);
+        let actual_interval = Duration::from_millis(1000);
         let duty = 10000;
 
-        let next_duty = get_next_duty(duty, actual_interval, desired_interval);
+        let next_duty = get_next_duty(duty, actual_interval, desired_interval, 1, 20000);
         assert_eq!(next_duty, duty);
+
+        // A 1% change on duty = 20 is 0.2, which rounds back to 20.
+        assert_eq!(
+            get_next_duty(20, Duration::from_millis(1010), desired_interval, 1, 20000),
+            20
+        );
     }
 
     #[test]
@@ -103,8 +194,148 @@ mod tests {
         let actual_interval = Duration::from_millis(835);
         let duty = 10000;
 
-        let next_duty = get_next_duty(duty, actual_interval, desired_interval);
-        // Duty must change by 5% max
+        let next_duty = get_next_duty(duty, actual_interval, desired_interval, 1, 20000);
+        // Duty must change by 5% max.
         assert_eq!(next_duty, 9500);
+    }
+
+    #[test]
+    fn test_duty_low_value_recovers_and_respects_floor() {
+        let desired = Duration::from_secs(1);
+        let slow = Duration::from_millis(1500);
+        let fast = Duration::from_millis(500);
+
+        assert_eq!(get_next_duty(10, slow, desired, 1, 1000), 11);
+        assert_eq!(get_next_duty(1, slow, desired, 1, 1000), 2);
+        assert_eq!(get_next_duty(10, fast, desired, 10, 1000), 10);
+        assert_eq!(get_next_duty(1, fast, desired, 1, 1000), 1);
+    }
+
+    #[test]
+    fn test_duty_rounding_symmetry() {
+        let desired = Duration::from_secs(1);
+        assert_eq!(
+            get_next_duty(100, Duration::from_millis(1010), desired, 1, 1000),
+            101
+        );
+        assert_eq!(
+            get_next_duty(100, Duration::from_millis(990), desired, 1, 1000),
+            99
+        );
+    }
+
+    #[derive(Debug, Default)]
+    struct SimEnv(AtomicI64);
+
+    impl Environment for SimEnv {
+        fn wait_for_event_with_deadline(
+            &self,
+            event: &AtomicBool,
+            tick: Option<async_scheduler::time::Instant>,
+        ) {
+            if !event.load(Ordering::Acquire)
+                && let Some(deadline) = tick
+            {
+                self.0.fetch_max(deadline.ticks(), Ordering::Relaxed);
+            }
+        }
+
+        fn ticks(&self) -> async_scheduler::time::Instant {
+            async_scheduler::time::Instant::new(self.0.load(Ordering::Relaxed))
+        }
+    }
+
+    struct MockPwm<'a> {
+        max_duty: u16,
+        writes: &'a RefCell<[u16; 8]>,
+        count: &'a Cell<usize>,
+    }
+
+    impl ErrorType for MockPwm<'_> {
+        type Error = Infallible;
+    }
+
+    impl SetDutyCycle for MockPwm<'_> {
+        fn max_duty_cycle(&self) -> u16 {
+            self.max_duty
+        }
+
+        fn set_duty_cycle(&mut self, duty: u16) -> Result<(), Self::Error> {
+            let idx = self.count.get();
+            if idx < 8 {
+                self.writes.borrow_mut()[idx] = duty;
+            }
+            self.count.set(idx + 1);
+            Ok(())
+        }
+    }
+
+    struct MockWaiter<'a> {
+        mbox: &'a Mailbox<Instant>,
+        drained: &'a Cell<usize>,
+    }
+
+    impl EventWaiter for MockWaiter<'_> {
+        fn drain(&self) {
+            self.drained.set(self.drained.get() + 1);
+            let _ = self.mbox.try_read();
+        }
+
+        async fn wait(&self) -> Instant {
+            self.mbox.read().await.expect("mock mark wait failed")
+        }
+    }
+
+    #[test]
+    fn test_control_loop_drains_stale_mark_and_recovers_from_stall() {
+        let env = SimEnv::default();
+        let mbox = Mailbox::new();
+        // Pre-post a stale mark from before control_loop starts.
+        mbox.post(Instant::from_ticks(1));
+
+        let drained = Cell::new(0);
+        let writes = RefCell::new([0u16; 8]);
+        let count = Cell::new(0);
+
+        {
+            let pwm = MockPwm {
+                max_duty: 1000,
+                writes: &writes,
+                count: &count,
+            };
+            let waiter = MockWaiter {
+                mbox: &mbox,
+                drained: &drained,
+            };
+
+            let mut ctrl_loop = CavMotorControl::new(Duration::from_secs(1), 500, waiter, pwm);
+
+            let ctrl = pin!(async {
+                let _ = timeout(Duration::from_secs(10), ctrl_loop.run()).await;
+            });
+
+            let producer = pin!(async {
+                // First real mark at 500 ms after drain discards the stale mark at 10 ms.
+                sleep(Duration::from_millis(500)).await;
+                mbox.post(Instant::from_ticks(50));
+
+                // Stall for 4 s (> 3 s timeout): control_loop must raise duty from 500 to 600.
+                sleep(Duration::from_secs(4)).await;
+                mbox.post(Instant::from_ticks(450));
+
+                // Resume at exact 1 s period (duty must remain 600).
+                sleep(Duration::from_secs(1)).await;
+                mbox.post(Instant::from_ticks(550));
+                sleep(Duration::from_secs(1)).await;
+                mbox.post(Instant::from_ticks(650));
+            });
+
+            LocalExecutor::new(&env).run([ctrl, producer]);
+        }
+
+        assert_eq!(drained.get(), 1);
+        assert!(count.get() >= 2);
+        assert_eq!(writes.borrow()[0], 600);
+        assert_eq!(writes.borrow()[1], 600);
     }
 }

@@ -55,12 +55,13 @@ impl LidarMotorControl {
         // Let motor spin up
         sleep(initial_delay).await;
 
-        firmware::cav_motor_control::control_loop(
+        firmware::cav_motor_control::CavMotorControl::new(
             self.target_interval,
             duty,
             MarkWaiter {},
-            &mut self.motor_pin,
+            self.motor_pin,
         )
+        .run()
         .await
     }
 }
