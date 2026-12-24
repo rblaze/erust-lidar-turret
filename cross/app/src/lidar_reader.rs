@@ -96,7 +96,7 @@ impl LidarReader {
 
 pub static DISTANCE_QUEUE: Mutex<RefCell<DistanceQueue>> =
     Mutex::new(RefCell::new(DistanceQueue::new()));
-static LIDAR_UPDATE_EVENT: Mailbox<()> = Mailbox::new();
+pub static LIDAR_UPDATE_EVENT: Mailbox<()> = Mailbox::new();
 
 #[interrupt]
 fn USART2() {

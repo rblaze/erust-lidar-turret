@@ -12,7 +12,7 @@ use firmware::error::Error;
 use firmware::time::{Duration, Instant, sleep};
 
 use crate::host_usart::HOST_DATA_READY;
-use crate::lidar_reader::DISTANCE_QUEUE;
+use crate::lidar_reader::{DISTANCE_QUEUE, LIDAR_UPDATE_EVENT};
 use crate::system_time::Ticker;
 
 pub type MotorPwmPin = PwmPin<TIM3, Channel1, PA6<Analog>>;
@@ -50,7 +50,7 @@ impl LidarMotorControl {
 
     pub async fn task(mut self, initial_delay: Duration) -> Result<(), Error> {
         let duty = self.motor_pin.max_duty_cycle() / 2;
-        self.motor_pin.set_duty_cycle(duty);
+        self.motor_pin.set_duty_cycle(duty)?;
 
         // Let motor spin up
         sleep(initial_delay).await;
@@ -100,15 +100,14 @@ fn EXTI0_1() {
     #[allow(unsafe_code)]
     let mut exti = unsafe { EXTI::steal() };
 
-    let falling = exti.is_pending(Event::Gpio1, SignalEdge::Falling);
-    exti.unpend(Event::Gpio1);
-
-    if falling {
+    if exti.is_pending(Event::Gpio1, SignalEdge::Falling) {
+        exti.unpend(Event::Gpio1);
         let now = critical_section::with(|cs| {
             DISTANCE_QUEUE.borrow_ref_mut(cs).set_zero_mark();
             Instant::from_ticks(Ticker::ticks_in_cs(cs))
         });
         WHEEL_MARK.post(now);
         HOST_DATA_READY.post(());
+        LIDAR_UPDATE_EVENT.post(());
     }
 }
