@@ -95,6 +95,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "361a90feb7004eca4019fb28352a9465666b24f840f5c3cddf0ff13920590b89"
 
 [[package]]
+name = "embedded-io"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9eb1aa714776b75c7e67e1da744b81a129b3ff919c8712b5e1b32252c1f07cc7"
+
+[[package]]
 name = "firmware"
 version = "0.1.0"
 dependencies = [
@@ -218,7 +224,7 @@ checksum = "388a1df253eca08550bef6c72392cfe7c30914bf41df5269b68cbd6ff8f570a3"
 [[package]]
 name = "stm32g0"
 version = "0.16.0"
-source = "git+https://github.com/stm32-rs/stm32-rs-nightlies#b8a3a52bcb3f79bddd04dcd4b3e5761d089f7473"
+source = "git+https://github.com/stm32-rs/stm32-rs-nightlies#6ef675a5dac645f39d37d9f823d70cc73e6099db"
 dependencies = [
  "cortex-m",
  "cortex-m-rt",
@@ -229,11 +235,12 @@ dependencies = [
 [[package]]
 name = "stm32g0-hal"
 version = "0.2.1"
-source = "git+https://github.com/rblaze/erust-stm32g0-hal.git#75af3488d56ad72bf26b3d60eae74ee35e4b89e5"
+source = "git+https://github.com/rblaze/erust-stm32g0-hal.git#f28304827c6b4f5d36c517d2eb19776373eb6b41"
 dependencies = [
  "cortex-m",
  "critical-section",
  "embedded-hal 1.0.0",
+ "embedded-io",
  "fugit",
  "paste",
  "stm32g0",
@@ -264,18 +271,18 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",

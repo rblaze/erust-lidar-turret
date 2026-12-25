@@ -1,56 +1,38 @@
+use core::cell::RefCell;
+
 use async_scheduler::sync::mailbox::Mailbox;
+use critical_section::Mutex;
 use firmware::distance_queue::Report;
 use firmware::error::Error;
-use stm32g0_hal::gpio::Alternate;
-use stm32g0_hal::gpio::gpiob::{PB10, PB11};
+use stm32g0_hal::gpio::Analog;
+use stm32g0_hal::gpio::gpiob::PB11;
 use stm32g0_hal::pac::{Interrupt, NVIC, USART3, interrupt};
-use stm32g0_hal::rcc::{Rcc, ResetEnable};
+use stm32g0_hal::rcc::Rcc;
+use stm32g0_hal::usart::{Config, NoTx, Tx, TxEvent, UsartExt};
 
 use crate::lidar_reader::DISTANCE_QUEUE;
 
-pub struct HostUsart {
-    usart: USART3,
-}
+pub struct HostUsart {}
 
 impl HostUsart {
-    pub fn new(
-        _usart_tx: PB10<Alternate<4>>,
-        _usart_rx: PB11<Alternate<4>>,
-        usart: USART3,
-        rcc: &mut Rcc,
-    ) -> Self {
-        Self::init_usart(&usart, rcc);
+    pub fn new(usart_rx: PB11<Analog>, usart: USART3, rcc: &mut Rcc) -> Result<Self, Error> {
+        // Swap TX/RX: breakout board has TX and RX swapped on debug connector.
+        let config = Config::new(230_400).swap_tx_rx(true).rx_enabled(false);
+        let (tx, _rx) = usart
+            .constrain(NoTx, usart_rx, &config, rcc)
+            .map_err(|_| Error::InvalidConfig)?
+            .split();
 
-        Self { usart }
-    }
+        critical_section::with(|cs| {
+            *HOST_TX.borrow_ref_mut(cs) = Some(tx);
+        });
 
-    fn init_usart(usart: &USART3, rcc: &mut Rcc) {
-        // USART for host communication
-        USART3::enable(rcc);
-        USART3::reset(rcc);
-
-        // Set 8 bit word length, no parity
-        usart
-            .cr1()
-            .write(|w| w.m1().clear_bit().m0().clear_bit().pce().disabled());
-        // Set 1 stop bit
-        usart.cr2().write(|w| w.stop().stop1());
-        // Set bit rate to 230400, rounded to nearest integer.
-        // Assume usart_presc=1, USART running on PCLK.
-        let usart_div = (rcc.pclk().to_Hz() + 230400 / 2) / 230400;
-        usart.brr().write(|w| w.brr().set(usart_div as u16));
-        // Swap TX/RX - breakout board has TX and RX swapped on debug connector.
-        usart.cr2().modify(|_, w| w.swap().set_bit());
-        // Enable USART
-        usart.cr1().modify(|_, w| w.ue().enabled());
-        // Enable transmitter.
-        usart.cr1().modify(|_, w| w.te().enabled());
-
-        // Enable interrupts
         #[allow(unsafe_code)]
         unsafe {
             NVIC::unmask(Interrupt::USART3_USART4_LPUART1);
         }
+
+        Ok(Self {})
     }
 
     pub async fn task(&self) -> Result<(), Error> {
@@ -78,35 +60,46 @@ impl HostUsart {
     }
 
     async fn write_byte(&self, byte: u8) -> Result<(), Error> {
-        let wait_for_txe = critical_section::with(|_| {
-            if self.usart.isr().read().txe().is_full() {
-                let _ = HOST_TX_READY.try_read();
-                self.usart.cr1().modify(|_, w| w.txeie().enabled());
-                true
-            } else {
-                false
+        loop {
+            let written = critical_section::with(|cs| {
+                let mut borrow = HOST_TX.borrow_ref_mut(cs);
+                let tx = borrow.as_mut().expect("HOST_TX not initialized");
+                if tx.try_write(byte) {
+                    true
+                } else {
+                    let _ = HOST_TX_READY.try_read();
+                    tx.listen(TxEvent::TxEmpty);
+                    false
+                }
+            });
+            if written {
+                return Ok(());
             }
-        });
-
-        if wait_for_txe {
             HOST_TX_READY.read().await?;
         }
-
-        self.usart.tdr().write(|w| w.tdr().set(byte.into()));
-        Ok(())
     }
 }
 
+static HOST_TX: Mutex<RefCell<Option<Tx<USART3>>>> = Mutex::new(RefCell::new(None));
 pub static HOST_DATA_READY: Mailbox<()> = Mailbox::new();
 static HOST_TX_READY: Mailbox<()> = Mailbox::new();
 
 #[interrupt]
 fn USART3_USART4_LPUART1() {
-    #[allow(unsafe_code)]
-    let usart = unsafe { USART3::steal() };
+    let notify = critical_section::with(|cs| {
+        let mut borrow = HOST_TX.borrow_ref_mut(cs);
+        let Some(tx) = borrow.as_mut() else {
+            return false;
+        };
+        if tx.is_listening(TxEvent::TxEmpty) && tx.is_pending(TxEvent::TxEmpty) {
+            tx.unlisten(TxEvent::TxEmpty);
+            true
+        } else {
+            false
+        }
+    });
 
-    if usart.cr1().read().txeie().is_enabled() && usart.isr().read().txe().is_not_full() {
-        usart.cr1().modify(|_, w| w.txeie().disabled());
+    if notify {
         HOST_TX_READY.post(());
     }
 }

@@ -104,12 +104,7 @@ fn main() -> ! {
             HertzU64::Hz(1),
         );
 
-        let host_usart = host_usart::HostUsart::new(
-            gpiob.pb10.into_alternate(),
-            gpiob.pb11.into_alternate(),
-            dp.USART3,
-            &mut rcc,
-        );
+        let host_usart = host_usart::HostUsart::new(gpiob.pb11, dp.USART3, &mut rcc)?;
 
         let laser_motor_control = laser_motor_control::LaserMotorControl::new(
             gpioa.pa8.into_push_pull_output(),
@@ -121,12 +116,8 @@ fn main() -> ! {
             &mut rcc,
         )?;
 
-        let mut lidar_reader = lidar_reader::LidarReader::new(
-            gpioa.pa2.into_alternate(),
-            gpioa.pa3.into_alternate(),
-            dp.USART2,
-            &mut rcc,
-        );
+        let mut lidar_reader =
+            lidar_reader::LidarReader::new(gpioa.pa2, gpioa.pa3, dp.USART2, &mut rcc)?;
 
         debug_rprintln!("entering control loop");
 

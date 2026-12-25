@@ -14,6 +14,8 @@ pub enum Error {
     MotorStall,
     #[error("Queue overrun")]
     QueueOverrun,
+    #[error("Invalid peripheral configuration")]
+    InvalidConfig,
 }
 
 impl From<Infallible> for Error {
